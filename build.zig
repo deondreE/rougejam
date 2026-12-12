@@ -99,6 +99,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "rouge", .module = mod },
+                .{ .name = "freetype", .module = t.mod },
             },
         }),
     });
