@@ -1,3 +1,13 @@
+//! D3D11 device + flip-model swapchain + backbuffer/depth management,
+//! with small helpers for the resources you create constantly.
+//!
+//!     var gfx = try Gfx.init(window.hwnd, window.width, window.height, .{});
+//!     defer gfx.deinit();
+//!     // on Window.Event.resize: try gfx.resize(w, h);
+//!     gfx.beginFrame(.{ 0.1, 0.1, 0.1, 1 });
+//!     ... gfx.ctx draw calls ...
+//!     try gfx.present();
+
 const std = @import("std");
 const builtin = @import("builtin");
 const w = @import("win32.zig");
@@ -172,6 +182,10 @@ pub fn present(self: *Gfx) Error!void {
     if (hr == d3d.DXGI_STATUS_OCCLUDED) return;
     try check(hr, "Present");
 }
+
+// ---------------------------------------------------------------------------
+// Shaders
+// ---------------------------------------------------------------------------
 
 pub const ShaderStage = enum {
     vertex,
@@ -366,4 +380,68 @@ pub fn createSamplerState(self: *Gfx, desc: d3d.SAMPLER_DESC) Error!*d3d.ID3D11S
     var out: ?*d3d.ID3D11SamplerState = null;
     try check(self.device.CreateSamplerState(&desc, &out), "CreateSamplerState");
     return out.?;
+}
+
+// ---------------------------------------------------------------------------
+// Render targets
+// ---------------------------------------------------------------------------
+
+pub const RenderTarget = struct {
+    texture: *d3d.ID3D11Texture2D,
+    rtv: *d3d.ID3D11RenderTargetView,
+    srv: *d3d.ID3D11ShaderResourceView,
+    width: u32,
+    height: u32,
+
+    pub fn deinit(self: *RenderTarget) void {
+        d3d.release(self.srv);
+        d3d.release(self.rtv);
+        d3d.release(self.texture);
+    }
+
+    pub fn viewport(self: *const RenderTarget) d3d.VIEWPORT {
+        return .{ .Width = @floatFromInt(self.width), .Height = @floatFromInt(self.height) };
+    }
+};
+
+/// Offscreen color target you can render into and then sample.
+pub fn createRenderTarget(self: *Gfx, width: u32, height: u32, format: d3d.FORMAT) Error!RenderTarget {
+    const desc: d3d.TEXTURE2D_DESC = .{
+        .Width = width,
+        .Height = height,
+        .Format = format,
+        .BindFlags = d3d.BIND_RENDER_TARGET | d3d.BIND_SHADER_RESOURCE,
+    };
+    var tex: ?*d3d.ID3D11Texture2D = null;
+    try check(self.device.CreateTexture2D(&desc, null, &tex), "CreateTexture2D(render target)");
+    errdefer d3d.release(tex.?);
+    var rtv: ?*d3d.ID3D11RenderTargetView = null;
+    try check(self.device.CreateRenderTargetView(d3d.asResource(tex.?), null, &rtv), "CreateRenderTargetView");
+    errdefer d3d.release(rtv.?);
+    var srv: ?*d3d.ID3D11ShaderResourceView = null;
+    try check(self.device.CreateShaderResourceView(d3d.asResource(tex.?), null, &srv), "CreateShaderResourceView");
+    return .{ .texture = tex.?, .rtv = rtv.?, .srv = srv.?, .width = width, .height = height };
+}
+
+/// GPU texture you update from the CPU with `ctx.UpdateSubresource` (e.g. a glyph atlas).
+pub fn createUpdatableTexture(self: *Gfx, width: u32, height: u32, format: d3d.FORMAT) Error!Texture {
+    const desc: d3d.TEXTURE2D_DESC = .{
+        .Width = width,
+        .Height = height,
+        .Format = format,
+        .Usage = .DEFAULT,
+        .BindFlags = d3d.BIND_SHADER_RESOURCE,
+    };
+    var tex: ?*d3d.ID3D11Texture2D = null;
+    try check(self.device.CreateTexture2D(&desc, null, &tex), "CreateTexture2D(updatable)");
+    errdefer d3d.release(tex.?);
+    var srv: ?*d3d.ID3D11ShaderResourceView = null;
+    try check(self.device.CreateShaderResourceView(d3d.asResource(tex.?), null, &srv), "CreateShaderResourceView");
+    return .{ .texture = tex.?, .srv = srv.?, .width = width, .height = height };
+}
+
+/// Bind the swapchain backbuffer (no depth) with a full-window viewport.
+pub fn bindBackbuffer(self: *Gfx) void {
+    self.ctx.OMSetRenderTargets(&.{self.backbuffer_rtv.?}, null);
+    self.ctx.RSSetViewports(&.{self.viewport()});
 }
