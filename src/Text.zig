@@ -41,41 +41,31 @@ const Face = struct {
     owned: ?[]u8 = null,
     size: u32 = 0,
 };
-// @Todo: Resize atlas.
-pub const TextError = error{
-    FreeTypeInit,
-    BadFont,
-    AtlasFull,
-    OutOfMemory,
-};
 
 pub const FontSystem = struct {
     gpa: std.mem.Allocator,
     lib: c.FT_Library,
-    faces: []Face,
+    faces: std.ArrayList(Face) = .empty,
     atlas_size: u32,
     pixels: []u8,
     packer: atlas.Packer,
     glyphs: std.AutoHashMapUnmanaged(u64, Glyph) = .empty,
-    scratch: std.ArrayList(u8) = .empty,
     dirty: ?atlas.Rect = null,
+    scratch: std.ArrayList(u8) = .empty,
 
-    // @Todo: could be arena.
+    pub const TextError = error{ FreeTypeInit, BadFont, AtlasFull, OutOfMemory };
+
     pub fn init(gpa: std.mem.Allocator, fonts: []const []const u8, atlas_size: u32) TextError!FontSystem {
         var lib: ?c.FT_Library = null;
         if (c.FT_Init_FreeType(&lib) != 0) return error.FreeTypeInit;
         errdefer _ = c.FT_Done_FreeType(lib);
 
-        const faces = try gpa.alloc(Face, fonts.len);
-        @memset(faces, .{});
-        errdefer gpa.free(faces);
         const pixels = try gpa.alloc(u8, atlas_size * atlas_size * 4);
         errdefer gpa.free(pixels);
 
         var self: FontSystem = .{
             .gpa = gpa,
             .lib = lib,
-            .faces = faces,
             .atlas_size = atlas_size,
             .pixels = pixels,
             .packer = .init(atlas_size, atlas_size, 1),
@@ -92,6 +82,7 @@ pub const FontSystem = struct {
         _ = c.FT_DonE_FreeType(self.lib);
         self.glyphs.deinit(self.gpa);
         self.scratch.deinit(self.gpa);
+        self.faces.deinit(self.gpa);
         self.gpa.free(self.faces);
         self.gpa.free(self.pixels);
     }
@@ -101,18 +92,27 @@ pub const FontSystem = struct {
         f.* = .{};
     }
 
+    pub fn addFont(self: *FontSystem, data: []const u8) TextError!usize {
+        try self.faces.append(self.gpa, .{});
+        const i = self.faces.items.len - 1;
+        self.setFont(i, data) catch |e| {
+            _ = self.faces.pop();
+            return e;
+        };
+        return i;
+    }
+
     pub fn setFont(self: *FontSystem, index: usize, data: []const u8) TextError!void {
         var face: c.FT_Face = null;
         if (c.FT_New_Memory_Face(self.lib, data.ptr, @intCast(data.len), 0, &face) != 0) return error.BadFont;
-        dropFace(&self.faces[index]);
-        self.faces[index] = .{ .face = face };
+        dropFace(&self.faces.items[index]);
+        self.faces.items[index] = .{ .face = face };
         self.reset();
     }
 
     pub fn clearFont(self: *FontSystem, index: usize) void {
         dropFace(&self.faces[index]);
         self.reset();
-        self.clearAtlas();
     }
 
     /// Throw away all glyphs in cache.
@@ -149,7 +149,7 @@ pub const FontSystem = struct {
     }
 
     fn useSize(self: *FontSystem, font: usize, size: u32) ?*c.FT_FaceRec {
-        const f = &self.faces[font];
+        const f = &self.faces.items[font];
         const face = f.face orelse null;
         if (f.size != size) {
             _ = c.FT_Set_Pixel_Sizes(face, 0, size);
@@ -272,7 +272,7 @@ pub const FontSystem = struct {
         return .{ max_w, line_count * m.line_height };
     }
 
-    fn lineHeight(self: *FontSystem, font: usize, line: []const u8, size: u32, mono: bool) TextError!f32 {
+    fn lineWidth(self: *FontSystem, font: usize, line: []const u8, size: u32, mono: bool) TextError!f32 {
         var w: f32 = 0;
         var prev: u21 = 0;
         var it: Utf8 = .{ .s = line };

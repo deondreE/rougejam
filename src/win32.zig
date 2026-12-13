@@ -273,6 +273,113 @@ pub fn readFileAlloc(gpa: std.mem.Allocator, path: []const u8, comptime alignmen
     return out;
 }
 
+// directory listing
+pub const FILE_ATTRIBUTE_DIRECTORY: DWORD = 0x10;
+pub const WIN32_FIND_DATAW = extern struct {
+    dwFileAttributes: DWORD,
+    ftCreationTime: FILETIME,
+    ftLastAccessTime: FILETIME,
+    ftLastWriteTime: FILETIME,
+    nFileSizeHigh: DWORD,
+    nFileSizeLow: DWORD,
+    dwReserved0: DWORD,
+    dwReserved1: DWORD,
+    cFileName: [260]u16,
+    cAlternateFileName: [14]u16,
+};
+pub extern "kernel32" fn FindFirstFileW([*:0]const u16, *WIN32_FIND_DATAW) callconv(WINAPI) usize;
+pub extern "kernel32" fn FindNextFileW(HANDLE, *WIN32_FIND_DATAW) callconv(WINAPI) BOOL;
+pub extern "kernel32" fn FindClose(HANDLE) callconv(WINAPI) BOOL;
+pub extern "kernel32" fn GetFullPathNameW([*:0]const u16, DWORD, [*]u16, ?*?[*]u16) callconv(WINAPI) DWORD;
+
+pub extern "kernel32" fn GetWindowsDirectoryW([*]u16, UINT) callconv(WINAPI) UINT;
+
+/// e.g. "C:/Windows"
+pub fn windowsDirAlloc(gpa: std.mem.Allocator) ![]u8 {
+    var wbuf: [512]u16 = undefined;
+    const n = GetWindowsDirectoryW(&wbuf, wbuf.len);
+    if (n == 0 or n >= wbuf.len) return gpa.dupe(u8, "C:/Windows");
+    var buf: [512 * 3]u8 = undefined;
+    const len = try std.unicode.utf16LeToUtf8(&buf, wbuf[0..n]);
+    return gpa.dupe(u8, buf[0..len]);
+}
+
+pub fn isDirectory(path: []const u8) bool {
+    var buf: [1024]u16 = undefined;
+    const wpath = widePath(&buf, path) orelse return false;
+    var data: WIN32_FILE_ATTRIBUTE_DATA = undefined;
+    if (GetFileAttributesExW(wpath, 0, &data) == 0) return false;
+    return data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+}
+
+/// Absolute form of a (possibly relative) path, UTF-8 with forward slashes.
+pub fn fullPathAlloc(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+    var buf: [1024]u16 = undefined;
+    const wpath = widePath(&buf, path) orelse return error.BadPath;
+    var out: [1024]u16 = undefined;
+    const n = GetFullPathNameW(wpath, out.len, &out, null);
+    if (n == 0 or n >= out.len) return error.BadPath;
+    var utf8: [1024 * 3]u8 = undefined;
+    const len = try std.unicode.utf16LeToUtf8(&utf8, out[0..n]);
+    const result = try gpa.dupe(u8, utf8[0..len]);
+    std.mem.replaceScalar(u8, result, '\\', '/');
+    return result;
+}
+
+pub const FoundFile = struct {
+    /// Path relative to the walked root, forward slashes.
+    rel: []u8,
+    mtime: u64,
+};
+
+/// Recursively list all files under `root` (allocations in `gpa`; caller frees).
+pub fn listFilesRecursive(gpa: std.mem.Allocator, root: []const u8, out: *std.ArrayList(FoundFile)) !void {
+    try walk(gpa, root, "", out, 0);
+}
+
+fn walk(gpa: std.mem.Allocator, root: []const u8, rel_dir: []const u8, out: *std.ArrayList(FoundFile), depth: u32) !void {
+    if (depth > 16) return;
+    const pattern = if (rel_dir.len == 0)
+        try std.fmt.allocPrint(gpa, "{s}/*", .{root})
+    else
+        try std.fmt.allocPrint(gpa, "{s}/{s}/*", .{ root, rel_dir });
+    defer gpa.free(pattern);
+    var buf: [1024]u16 = undefined;
+    const wpattern = widePath(&buf, pattern) orelse return;
+    var fd: WIN32_FIND_DATAW = undefined;
+    const h_raw = FindFirstFileW(wpattern, &fd);
+    if (h_raw == INVALID_HANDLE_VALUE) return;
+    const h: HANDLE = @ptrFromInt(h_raw);
+    defer _ = FindClose(h);
+    while (true) {
+        const name_w = std.mem.sliceTo(&fd.cFileName, 0);
+        var name_buf: [260 * 3]u8 = undefined;
+        if (std.unicode.utf16LeToUtf8(&name_buf, name_w)) |n| {
+            const name = name_buf[0..n];
+            if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..") and name[0] != '.') {
+                const rel = if (rel_dir.len == 0) try gpa.dupe(u8, name) else try std.fmt.allocPrint(gpa, "{s}/{s}", .{ rel_dir, name });
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) {
+                    defer gpa.free(rel);
+                    try walk(gpa, root, rel, out, depth + 1);
+                } else {
+                    try out.append(gpa, .{ .rel = rel, .mtime = (@as(u64, fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime });
+                }
+            }
+        } else |_| {}
+        if (FindNextFileW(h, &fd) == 0) break;
+    }
+}
+
+// threading primitives (std.Thread.Mutex/Condition moved into std.Io in 0.16+)
+pub const SRWLOCK = extern struct { ptr: ?*anyopaque = null };
+pub const CONDITION_VARIABLE = extern struct { ptr: ?*anyopaque = null };
+pub const INFINITE: DWORD = 0xFFFFFFFF;
+pub extern "kernel32" fn AcquireSRWLockExclusive(*SRWLOCK) callconv(WINAPI) void;
+pub extern "kernel32" fn ReleaseSRWLockExclusive(*SRWLOCK) callconv(WINAPI) void;
+pub extern "kernel32" fn SleepConditionVariableSRW(*CONDITION_VARIABLE, *SRWLOCK, DWORD, u32) callconv(WINAPI) BOOL;
+pub extern "kernel32" fn WakeConditionVariable(*CONDITION_VARIABLE) callconv(WINAPI) void;
+pub extern "kernel32" fn WakeAllConditionVariable(*CONDITION_VARIABLE) callconv(WINAPI) void;
+
 // helpers
 pub inline fn loword(x: anytype) u16 {
     return @truncate(@as(usize, @bitCast(x)));

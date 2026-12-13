@@ -90,6 +90,7 @@ pub fn main() !void {
             continue;
         }
         if (!paused) t += dt;
+        // draw(.thing, .{});
 
         try gfx.updateBuffer(cbuf, &FrameConstants{ .time = t, .aspect = window.aspect() });
 

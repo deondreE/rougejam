@@ -35,6 +35,14 @@ pub const shader_prelude =
     \\#define VIEW_SIZE (rouge_info.yz)
     \\struct VSIn  { float2 pos : POSITION; float2 uv : TEXCOORD0; float4 color : COLOR0; };
     \\struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 color : COLOR0; float2 world : TEXCOORD1; };
+    \\VSOut rouge_vs(VSIn i) {
+    \\ VSOut o;
+    \\ o.pos = float4(i.pos * rouge_xform.xy + rouge_xform.zw, 0.0, 1.0);
+    \\ o.uv = i.uv;
+    \\ o.color = i.color;
+    \\ o.world = i.pos;
+    \\ return o;
+    \\}
 ;
 
 const default_ps_sr = shader_prelude ++
@@ -59,7 +67,6 @@ pub const Options = struct {
     pixel_art: bool = true,
     clear_color: Color = .{ 0.08, 0.08, 0.1, 1 },
     letterbox_color: Color = black,
-    hot_reload: bool = builtin.mode == .debug,
     max_quads: u32 = 8192, // likely can be more.
 };
 
@@ -218,12 +225,17 @@ pub fn init(gpa: std.mem.Allocator, gfx: *Gfx, options: Options) !*Renderer {
     return self;
 }
 
+pub fn deinit(self: *Renderer) void {
+    self.releaseProgram(self.default);
+    self.white_tex.deinit();
+    if (self.canvas) |*c| c.deinit();
+    inline for (.{ self.vb, self.ib, self.globals_cb, self.layout, self.blit_vs, self.blit_ps, self.blend, self.raster, self.depth_off, self.sampler }) |o| d3d.release(o);
+    self.gpa.free(self.verts);
+    self.gpa.destroy(self);
+}
+
 pub fn begin(self: *Renderer) void {
     self.time = self.timer.elapsed();
-    if (self.options.hot_reload and self.time >= self.next_watch) {
-        self.next_watch = self.time + 0.25;
-        for (self.watchers.items) |wt| wt.poll(wt.ctx);
-    }
     const ctx = self.gfx.ctx;
     if (self.canvas) |*c| {
         ctx.OMSetRenderTargets(&.{c.rtv}, null);
