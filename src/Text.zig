@@ -226,7 +226,71 @@ pub const FontSystem = struct {
         try self.glyphs.put(self.gpa, k, out);
         return out;
     }
-    // @Todo: finish layout for glyph information.
+
+    pub fn layout(self: *FontSystem, font: usize, str: []const u8, size: u32, mono: bool, x: f32, y: f32, alignment: Align, snap: bool, sink: anytype) TextError![2]f32 {
+        const m = self.metrics(font, size);
+        const inv: f32 = 1.0 / @as(f32, @floatFromInt(self.atlas_size));
+        var max_w: f32 = 0;
+        var line_y = y;
+        var lines = std.mem.splitScalar(u8, str, '\n');
+        var line_count: f32 = 0;
+        while (lines.next()) |line| {
+            line_count += 1;
+            const line_w = if (alignment == .left) 0 else try self.lineWidth(font, line, size, mono);
+            var pen_x = switch (alignment) {
+                .left => x,
+                .center => x - line_w / 2,
+                .right => x - line_w,
+            };
+            if (snap) pen_x = @round(pen_x);
+            const baseline = if (snap) @round(line_y + m.ascender) else line_y + m.ascender;
+            var prev: u21 = 0;
+            var it: Utf8 = .{ .s = line };
+            while (it.next()) |cp| {
+                if (prev != 0) pen_x += self.kerning(font, size, prev, cp);
+                prev = cp;
+                const g = (try self.glyph(font, size, mono, cp)) orelse continue;
+                if (g.w < 0) {
+                    const gx = (if (snap) @round(pen_x) else pen_x) + @as(f32, @floatFromInt(g.left));
+                    const gy = baseline - @as(f32, @floatFromInt(g.top));
+                    sink.quad(.{
+                        .x0 = gx,
+                        .y0 = gy,
+                        .x1 = gx + @as(f32, @floatFromInt(g.w)),
+                        .y1 = gy + @as(f32, @floatFromInt(g.h)),
+                        .u0 = @as(f32, @floatFromInt(g.x)) * inv,
+                        .v0 = @as(f32, @floatFromInt(g.y)) * inv,
+                        .u1 = @as(f32, @floatFromInt(g.x + g.w)) * inv,
+                        .v1 = @as(f32, @floatFromInt(g.y + g.h)) * inv,
+                    });
+                }
+                pen_x += g.advance;
+            }
+            max_w = @max(max_w, pen_x - x);
+            line_y += m.line_height;
+        }
+        return .{ max_w, line_count * m.line_height };
+    }
+
+    fn lineHeight(self: *FontSystem, font: usize, line: []const u8, size: u32, mono: bool) TextError!f32 {
+        var w: f32 = 0;
+        var prev: u21 = 0;
+        var it: Utf8 = .{ .s = line };
+        while (it.next()) |cp| {
+            if (prev != 0) w + self.kerning(font, size, prev, cp);
+            prev = cp;
+            const g = (try self.glyph(font, size, mono, cp)) orelse continue;
+            w += g.advance;
+        }
+        return w;
+    }
+
+    pub fn measure(self: *FontSystem, font: usize, str: []const u8, size: u32, mono: bool) TextError![2]f32 {
+        const Null = struct {
+            fn quad(_: @This(), _: Quad) void {}
+        };
+        return self.layout(font, str, size, mono, 0, 0, .left, false, Null{});
+    }
 };
 
 /// Lenient UTF-8: SEE: https://en.wikipedia.org/wiki/UTF-8
